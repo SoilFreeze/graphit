@@ -15,7 +15,7 @@ from app.utils.config import PROJECT_ID, DATASET_ID, MASTER_VIEW
 
 
 # =============================================================================
-# HELPER FUNCTIONS FOR FULL PROJECT EXCEL EXPORT
+# HELPER FUNCTIONS FOR FULL PROJECT & BANK EXCEL EXPORTS
 # =============================================================================
 
 def natural_sort_key(text):
@@ -80,6 +80,27 @@ def fetch_full_project_data(client, project_id, include_masked=False):
         query_parameters=[bigquery.ScalarQueryParameter("root_job_id", "STRING", root_job_id)]
     )
     return client.query(query, job_config=job_config).to_dataframe()
+
+
+def filter_bank_data_only(df):
+    """Filters a project dataframe down to Brine Bank sensors only (excludes Temp Pipes & Ambient)."""
+    if df.empty:
+        return df
+
+    clean_loc = df['Location'].fillna('').astype(str).str.strip().str.upper()
+    clean_bank = df['Bank'].fillna('').astype(str).str.strip().str.upper()
+    depth_num = pd.to_numeric(df['Depth'], errors='coerce')
+
+    is_not_temp_pipe = depth_num.isna()
+    is_not_ambient = ~clean_loc.str.contains('AMB', na=False) & ~clean_bank.str.contains('AMB', na=False)
+    is_bank = (
+        ~clean_bank.isin(['', '—', '-', 'NAN', 'NONE']) |
+        clean_loc.str.startswith('S') |
+        clean_loc.str.startswith('R') |
+        clean_loc.str.contains('BANK', na=False)
+    )
+
+    return df[is_not_temp_pipe & is_not_ambient & is_bank].copy()
 
 
 def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", resample_hourly=True):
@@ -196,7 +217,7 @@ def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", r
 def render_data_processing_page(selected_project):
     """
     Page Name: Data Processing
-    Handles manual file ingestion, full-project multi-tab Excel exports,
+    Handles manual file ingestion, full-project & bank multi-tab Excel exports,
     and Theoretical Reference Curve Library.
     """
     st.header("⚙️ Data Processing & Reference Engine")
@@ -323,7 +344,7 @@ def render_data_processing_page(selected_project):
                         st.success("Batch Upload Complete!")
                         st.cache_data.clear()
 
-    # --- TAB 2: FULL PROJECT EXCEL EXPORT ---
+    # --- TAB 2: FULL PROJECT & BANK EXCEL EXPORT ---
     with tab_export:
         st.subheader("📥 Project Closeout Data Export")
         if not selected_project or selected_project == "All Projects":
@@ -345,19 +366,42 @@ def render_data_processing_page(selected_project):
                 st.session_state.pop('ready_excel_bytes', None)
                 st.session_state.pop('ready_excel_name', None)
 
-            if st.button("📥 Export Full Project Data to Excel", type="primary", use_container_width=True):
-                with st.spinner(f"Pulling all-time data for {selected_project} and building Excel tabs..."):
+            col_bank, col_full = st.columns(2)
+            export_bank_clicked = col_bank.button(
+                "📥 Export Bank Info to Excel",
+                use_container_width=True
+            )
+            export_full_clicked = col_full.button(
+                "📥 Export Full Project Data to Excel",
+                type="primary",
+                use_container_width=True
+            )
+
+            if export_bank_clicked or export_full_clicked:
+                export_type = "Bank" if export_bank_clicked else "Full"
+                spinner_msg = (
+                    f"Pulling brine bank data for {selected_project}..."
+                    if export_type == "Bank"
+                    else f"Pulling all-time data for {selected_project} and building Excel tabs..."
+                )
+
+                with st.spinner(spinner_msg):
                     full_df = fetch_full_project_data(
                         client=client,
                         project_id=selected_project,
                         include_masked=include_masked
                     )
 
-                    if full_df.empty:
-                        st.warning("No telemetry records found for this project.")
+                    if export_type == "Bank":
+                        target_df = filter_bank_data_only(full_df)
+                    else:
+                        target_df = full_df
+
+                    if target_df.empty:
+                        st.warning(f"No {export_type.lower()} telemetry records found for this project.")
                     else:
                         excel_bytes = build_project_closeout_excel(
-                            df=full_df,
+                            df=target_df,
                             display_tz=display_tz,
                             unit_mode=unit_mode,
                             resample_hourly=resample_hourly
@@ -365,11 +409,11 @@ def render_data_processing_page(selected_project):
 
                         safe_proj_name = re.sub(r'[^A-Za-z0-9_-]+', '_', selected_project)
                         st.session_state['ready_excel_bytes'] = excel_bytes
-                        st.session_state['ready_excel_name'] = f"{safe_proj_name}_Full_Data_{datetime.now().strftime('%Y%m%d')}.xlsx"
+                        st.session_state['ready_excel_name'] = f"{safe_proj_name}_{export_type}_Data_{datetime.now().strftime('%Y%m%d')}.xlsx"
                         st.session_state['ready_excel_project'] = selected_project
 
-                        valid_locs = full_df[~full_df['Location'].astype(str).str.upper().isin(['UNASSIGNED', 'NAN', 'NONE', ''])]['Location'].nunique()
-                        st.success(f"✅ Excel file ready! Generated {valid_locs} tabs from {len(full_df):,} records.")
+                        valid_locs = target_df[~target_df['Location'].astype(str).str.upper().isin(['UNASSIGNED', 'NAN', 'NONE', ''])]['Location'].nunique()
+                        st.success(f"✅ {export_type} Excel file ready! Generated {valid_locs} tabs from {len(target_df):,} records.")
 
             if 'ready_excel_bytes' in st.session_state:
                 st.download_button(
