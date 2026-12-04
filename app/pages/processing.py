@@ -8,6 +8,7 @@ from datetime import datetime
 from google.cloud import bigquery
 from openpyxl.utils import get_column_letter
 from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.chart import LineChart, Reference
 
 # Import your custom app modules
 from app.data.processor import get_bq_client
@@ -103,8 +104,8 @@ def filter_bank_data_only(df):
     return df[is_not_temp_pipe & is_not_ambient & is_bank].copy()
 
 
-def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", resample_hourly=True):
-    """Builds a formatted multi-tab Excel workbook (1 tab per Temp Pipe & Brine Bank)."""
+def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", resample_hourly=True, include_charts=True):
+    """Builds a formatted multi-tab Excel workbook (1 tab per Temp Pipe & Brine Bank) with optional charts."""
     output = io.BytesIO()
     unit_label = "°C" if unit_mode == "Celsius" else "°F"
 
@@ -184,14 +185,15 @@ def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", r
                 aggfunc='mean' if resample_hourly else 'first'
             ).reindex(columns=ordered_cols).round(1).reset_index()
 
+            # Store as timezone-naive datetime so Excel treats it as a real date axis
             ts_col_name = f"Timestamp ({display_tz})"
             wide_df.rename(columns={'timestamp': ts_col_name}, inplace=True)
-            wide_df[ts_col_name] = wide_df[ts_col_name].dt.strftime('%Y-%m-%d %H:%M:%S')
+            wide_df[ts_col_name] = wide_df[ts_col_name].dt.tz_localize(None)
 
             sheet_title = sanitize_sheet_name(tab_name, used_sheet_names)
             wide_df.to_excel(writer, sheet_name=sheet_title, index=False)
 
-        # STYLING PASS
+        # STYLING & CHART GENERATION PASS
         header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
         header_font = Font(color="FFFFFF", bold=True)
 
@@ -203,8 +205,37 @@ def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", r
                 cell.font = header_font
                 cell.alignment = Alignment(horizontal="center", vertical="center")
 
-                max_len = max((len(str(c.value or "")) for c in col[:200]), default=10)
-                ws.column_dimensions[get_column_letter(col_idx)].width = max(max_len + 4, 14)
+                # Format column A as readable Excel dates on data tabs
+                if col_idx == 1 and sheetname != summary_sheet:
+                    for c in col[1:]:
+                        c.number_format = "mm/dd/yyyy hh:mm"
+                    ws.column_dimensions[get_column_letter(col_idx)].width = 20
+                else:
+                    max_len = max((len(str(c.value or "")) for c in col[:200]), default=10)
+                    ws.column_dimensions[get_column_letter(col_idx)].width = max(max_len + 4, 14)
+
+            # Embed a native Excel Line Chart on every data tab
+            if include_charts and sheetname != summary_sheet and ws.max_row > 1 and ws.max_column > 1:
+                chart = LineChart()
+                chart.title = f"{sheetname} - Time vs Temperature"
+                chart.style = 10
+                chart.y_axis.title = f"Temperature ({unit_label})"
+                chart.x_axis.title = f"Timestamp ({display_tz})"
+                chart.x_axis.number_format = "mm/dd/yy"
+                chart.width = 24
+                chart.height = 13
+
+                data_ref = Reference(ws, min_col=2, min_row=1, max_col=ws.max_column, max_row=ws.max_row)
+                cats_ref = Reference(ws, min_col=1, min_row=2, max_row=ws.max_row)
+                chart.add_data(data_ref, titles_from_data=True)
+                chart.set_categories(cats_ref)
+
+                # Clean up line thickness so multi-sensor plots stay readable
+                for s in chart.series:
+                    s.graphicalProperties.line.width = 19050  # ~1.5 pt
+
+                anchor_col = get_column_letter(ws.max_column + 2)
+                ws.add_chart(chart, f"{anchor_col}2")
 
     output.seek(0)
     return output.getvalue()
@@ -353,13 +384,18 @@ def render_data_processing_page(selected_project):
             unit_mode = st.session_state.get("unit_mode", "Fahrenheit")
             display_tz = st.session_state.get("display_tz", "UTC")
 
-            c1, c2 = st.columns(2)
+            c1, c2, c3 = st.columns(3)
             resample_hourly = c1.checkbox(
                 "Resample to Hourly Averages",
                 value=True,
                 help="Recommended for completed multi-month projects to keep file sizes fast and clean."
             )
-            include_masked = c2.checkbox("Include Masked Data", value=False)
+            include_charts = c2.checkbox(
+                "Include Charts in Excel",
+                value=True,
+                help="Embeds a native Excel line chart on each Temp Pipe and Brine Bank tab."
+            )
+            include_masked = c3.checkbox("Include Masked Data", value=False)
 
             # Clear old file buffer if user switches projects
             if st.session_state.get('ready_excel_project') != selected_project:
@@ -404,7 +440,8 @@ def render_data_processing_page(selected_project):
                             df=target_df,
                             display_tz=display_tz,
                             unit_mode=unit_mode,
-                            resample_hourly=resample_hourly
+                            resample_hourly=resample_hourly,
+                            include_charts=include_charts
                         )
 
                         safe_proj_name = re.sub(r'[^A-Za-z0-9_-]+', '_', selected_project)
