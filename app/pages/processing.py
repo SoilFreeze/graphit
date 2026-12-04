@@ -2,12 +2,189 @@ import streamlit as st
 import pandas as pd
 import zipfile
 import time
-from datetime import datetime, timedelta
+import io
+import re
+from datetime import datetime
 from google.cloud import bigquery
+from openpyxl.utils import get_column_letter
+from openpyxl.styles import Font, PatternFill, Alignment
 
 # Import your custom app modules
-from app.data.processor import get_bq_client, get_universal_portal_data
-from app.utils.config import PROJECT_ID, DATASET_ID
+from app.data.processor import get_bq_client
+from app.utils.config import PROJECT_ID, DATASET_ID, MASTER_VIEW
+
+
+# =============================================================================
+# HELPER FUNCTIONS FOR FULL PROJECT EXCEL EXPORT
+# =============================================================================
+
+def natural_sort_key(text):
+    """Sorts strings containing numbers logically (e.g., T1, T2, T10)."""
+    return [int(c) if c.isdigit() else str(c).lower() for c in re.split(r'(\d+)', str(text))]
+
+
+def sanitize_sheet_name(name, existing_names):
+    """Enforces Excel's 31-character tab limit and strips forbidden characters."""
+    clean = re.sub(r'[:\\/?*\[\]]', '_', str(name)).strip() or "Sheet"
+    base = clean[:28]
+    candidate = clean[:31]
+    counter = 1
+    while candidate in existing_names:
+        candidate = f"{base}_{counter}"
+        counter += 1
+    existing_names.add(candidate)
+    return candidate
+
+
+def fetch_full_project_data(client, project_id, include_masked=False):
+    """
+    Pulls the entire historical dataset for a project from MASTER_VIEW
+    (no 35-day cutoff, supports alphanumeric phases, and works for archived jobs).
+    """
+    root_job_id = str(project_id).split('-')[0].strip()
+
+    phase_sql = ""
+    phase_match = re.search(r'(?i)Phase\s*([A-Za-z0-9]+)', str(project_id))
+    if phase_match:
+        target_phase = phase_match.group(1).upper()
+        phase_sql = f"AND UPPER(TRIM(CAST(Phase AS STRING))) = '{target_phase}'"
+
+    exclusions = ["'FALSE'", "'BADDATA'"]
+    if not include_masked:
+        exclusions.append("'MASKED'")
+    exclusion_str = ", ".join(exclusions)
+
+    query = f"""
+        SELECT 
+            Project as Raw_Project_Name,
+            NodeNum,
+            temperature,
+            timestamp,
+            COALESCE(NULLIF(TRIM(CAST(Location AS STRING)), ''), 'Unassigned') as Location,
+            COALESCE(NULLIF(TRIM(CAST(Bank AS STRING)), ''), '—') as Bank,
+            Depth,
+            Phase,
+            System,
+            approval_status
+        FROM `{MASTER_VIEW}`
+        WHERE Project LIKE CONCAT(@root_job_id, '%')
+          {phase_sql}
+          AND temperature >= -30.0 AND temperature <= 120.0
+          AND UPPER(CAST(Project AS STRING)) NOT LIKE '%OFFICE%'
+          AND UPPER(COALESCE(CAST(Location AS STRING), '')) NOT LIKE '%OFFICE%'
+          AND UPPER(COALESCE(CAST(approval_status AS STRING), 'TRUE')) NOT IN ({exclusion_str})
+        ORDER BY timestamp ASC
+    """
+
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter("root_job_id", "STRING", root_job_id)]
+    )
+    return client.query(query, job_config=job_config).to_dataframe()
+
+
+def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", resample_hourly=True):
+    """Builds a formatted multi-tab Excel workbook (1 tab per Temp Pipe & Brine Bank)."""
+    output = io.BytesIO()
+    unit_label = "°C" if unit_mode == "Celsius" else "°F"
+
+    work_df = df.copy()
+
+    # 1. Convert Timezone & Temperature Units
+    if work_df['timestamp'].dt.tz is None:
+        work_df['timestamp'] = work_df['timestamp'].dt.tz_localize('UTC')
+    work_df['timestamp'] = work_df['timestamp'].dt.tz_convert(display_tz)
+
+    if unit_mode == "Celsius":
+        work_df['temperature'] = ((work_df['temperature'] - 32.0) * 5.0 / 9.0).round(2)
+    else:
+        work_df['temperature'] = work_df['temperature'].round(2)
+
+    # 2. Clean Locations & Build Column Labels
+    work_df['Location'] = work_df['Location'].astype(str).str.strip()
+    work_df['Bank'] = work_df['Bank'].fillna('').astype(str).str.strip()
+    work_df['Depth_Num'] = pd.to_numeric(work_df['Depth'], errors='coerce')
+
+    work_df = work_df[~work_df['Location'].str.upper().isin(['UNASSIGNED', 'NAN', 'NONE', ''])]
+    work_df['Tab_Group'] = work_df['Location']
+
+    def make_col_label(row):
+        node = str(row['NodeNum']).strip()
+        if pd.notnull(row['Depth_Num']):
+            return f"{row['Depth_Num']:g}ft ({node})"
+        elif row['Bank'] not in ['', '—', '-', 'nan', 'None']:
+            return f"{row['Bank']} ({node})"
+        return node
+
+    work_df['Col_Label'] = work_df.apply(make_col_label, axis=1)
+    all_tabs = sorted(work_df['Tab_Group'].unique(), key=natural_sort_key)
+
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        used_sheet_names = set()
+
+        # TAB 1: PROJECT SUMMARY
+        summary_rows = []
+        for tab_name in all_tabs:
+            sub = work_df[work_df['Tab_Group'] == tab_name]
+            summary_rows.append({
+                "Tab / Location": tab_name,
+                "Sensors Count": sub['NodeNum'].nunique(),
+                "First Reading": sub['timestamp'].min().strftime('%Y-%m-%d %H:%M'),
+                "Last Reading": sub['timestamp'].max().strftime('%Y-%m-%d %H:%M'),
+                f"Min Temp ({unit_label})": sub['temperature'].min(),
+                f"Max Temp ({unit_label})": sub['temperature'].max(),
+                f"Avg Temp ({unit_label})": round(sub['temperature'].mean(), 2),
+                "Total Data Points": len(sub)
+            })
+        summary_sheet = sanitize_sheet_name("Project Summary", used_sheet_names)
+        pd.DataFrame(summary_rows).to_excel(writer, sheet_name=summary_sheet, index=False)
+
+        # INDIVIDUAL TABS: ONE PER TEMP PIPE / BANK
+        for tab_name in all_tabs:
+            tab_df = work_df[work_df['Tab_Group'] == tab_name].copy()
+            if tab_df.empty:
+                continue
+
+            # Order columns by Depth first (Temp Pipes), then naturally (Banks)
+            col_order_meta = tab_df[['Col_Label', 'Depth_Num']].drop_duplicates(subset=['Col_Label']).copy()
+            col_order_meta['depth_sort'] = col_order_meta['Depth_Num'].fillna(999999)
+            col_order_meta['nat_sort'] = col_order_meta['Col_Label'].apply(natural_sort_key)
+            ordered_cols = col_order_meta.sort_values(by=['depth_sort', 'nat_sort'])['Col_Label'].tolist()
+
+            if resample_hourly:
+                tab_df['timestamp'] = tab_df['timestamp'].dt.floor('1h')
+
+            wide_df = tab_df.pivot_table(
+                index='timestamp',
+                columns='Col_Label',
+                values='temperature',
+                aggfunc='mean' if resample_hourly else 'first'
+            ).reindex(columns=ordered_cols).round(1).reset_index()
+
+            ts_col_name = f"Timestamp ({display_tz})"
+            wide_df.rename(columns={'timestamp': ts_col_name}, inplace=True)
+            wide_df[ts_col_name] = wide_df[ts_col_name].dt.strftime('%Y-%m-%d %H:%M:%S')
+
+            sheet_title = sanitize_sheet_name(tab_name, used_sheet_names)
+            wide_df.to_excel(writer, sheet_name=sheet_title, index=False)
+
+        # STYLING PASS
+        header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True)
+
+        for sheetname, ws in writer.sheets.items():
+            ws.freeze_panes = "B2" if sheetname != summary_sheet else "A2"
+            for col_idx, col in enumerate(ws.columns, 1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                max_len = max((len(str(c.value or "")) for c in col[:200]), default=10)
+                ws.column_dimensions[get_column_letter(col_idx)].width = max(max_len + 4, 14)
+
+    output.seek(0)
+    return output.getvalue()
+
 
 # =============================================================================
 # Page: Data Processing
@@ -16,9 +193,8 @@ from app.utils.config import PROJECT_ID, DATASET_ID
 def render_data_processing_page(selected_project):
     """
     Page Name: Data Processing
-    Handles manual file ingestion, data masking limits filters, wide-format engineering exports,
+    Handles manual file ingestion, full-project multi-tab Excel exports,
     and Theoretical Reference Curve Library.
-    Write operations to external Google Sheet tables (Events, Chiller Registry) have been deprecated.
     """
     st.header("⚙️ Data Processing & Reference Engine")
     
@@ -27,7 +203,6 @@ def render_data_processing_page(selected_project):
         st.error("Database connection unavailable.")
         return
         
-    # Standardized 5-tab layout order matching blueprint specifications
     tab_upload, tab_export, tab_ref_library = st.tabs([
         "📄 Upload Telemetry", 
         "📥 Export Report",
@@ -39,7 +214,6 @@ def render_data_processing_page(selected_project):
         st.subheader("📄 Manual File Ingestion")
         st.info("Supports: Lord SensorConnect (Wide), Lord SensorCloud (Long), and Native SensorPush formats.")
         
-        # This line must be indented exactly 8 spaces under 'with tab_upload:'
         u_files = st.file_uploader(
             "Select CSV or Excel files", 
             type=['csv', 'xlsx', 'zip'], 
@@ -48,7 +222,6 @@ def render_data_processing_page(selected_project):
         ) 
     
         if u_files:
-            # All lines under 'if u_files:' must be indented at least 12 spaces
             all_processed_dfs = []
             target_table = None
     
@@ -68,7 +241,6 @@ def render_data_processing_page(selected_project):
                                 f_identifier = csv_name
                     elif f.name.endswith('.csv'):
                         f.seek(0)
-                        # Check for SensorConnect header
                         for i, line in enumerate(f):
                             if b"DATA_START" in line:
                                 is_sensorconnect, skip_rows = True, i + 1
@@ -102,17 +274,14 @@ def render_data_processing_page(selected_project):
                             df_processed['temperature'] = pd.to_numeric(df_raw[temp_h], errors='coerce')
                             target_table = "raw_lord"
                             
-                        else: # Generic SensorPush or similar CSV
+                        else:  # Generic SensorPush or similar CSV
                             t_match = next((h for h in actual_headers if 'timestamp' in h.lower() or 'time' in h.lower()), None)
                             v_match = next((h for h in actual_headers if 'temp' in h.lower() or 'probe' in h.lower()), None)
                             if t_match and v_match:
                                 df_processed['timestamp'] = pd.to_datetime(df_raw[t_match], errors='coerce', utc=True)
                                 df_processed['temperature'] = pd.to_numeric(df_raw[v_match], errors='coerce')
                                 
-                                # --- THE FIX: Clean SensorPush Export Filenames ---
                                 raw_filename = f_identifier.split('/')[-1].replace('.csv', '').strip()
-                                
-                                # If the filename contains '-starts-', split it and only keep the first part (the Node ID)
                                 if '-starts-' in raw_filename:
                                     clean_node_num = raw_filename.split('-starts-')[0].strip()
                                 else:
@@ -125,9 +294,7 @@ def render_data_processing_page(selected_project):
                             df_processed = df_processed.dropna(subset=['timestamp', 'temperature'])
                             all_processed_dfs.append(df_processed)
                             
-                            # Grab the actual parsed node number for the UI message
                             display_name = df_processed['NodeNum'].iloc[0] if 'NodeNum' in df_processed.columns else f_identifier
-                            
                             st.write(f"✅ {display_name}: {len(df_processed)} records.")
                 
                 except Exception as e:
@@ -153,50 +320,62 @@ def render_data_processing_page(selected_project):
                         st.success("Batch Upload Complete!")
                         st.cache_data.clear()
 
-    # --- TAB 2: EXPORT LOGIC ---
+    # --- TAB 2: FULL PROJECT EXCEL EXPORT ---
     with tab_export:
-        st.subheader("📥 Wide-Format Data Export")
+        st.subheader("📥 Project Closeout Data Export")
         if not selected_project or selected_project == "All Projects":
-            st.warning("⚠️ Select a specific project in the sidebar to export data.")
+            st.warning("⚠️ Select a specific project in the sidebar (check 'Show Archived Projects' if the job is closed).")
         else:
+            unit_mode = st.session_state.get("unit_mode", "Fahrenheit")
+            display_tz = st.session_state.get("display_tz", "UTC")
+
             c1, c2 = st.columns(2)
-            e_start = c1.date_input("Start Date", value=datetime.now() - timedelta(days=30))
-            e_end = c2.date_input("End Date", value=datetime.now())
-            
-            with st.spinner("Processing dashboard records..."):
-                full_df = get_universal_portal_data(selected_project)
-            
-            if not full_df.empty:
-                all_locs = sorted(full_df['Location'].unique().tolist())
-                selected_locs = st.multiselect("Filter by Location (Leave empty for ALL)", options=all_locs)
+            resample_hourly = c1.checkbox(
+                "Resample to Hourly Averages", 
+                value=True, 
+                help="Recommended for completed multi-month projects to keep file sizes fast and clean."
+            )
+            include_masked = c2.checkbox("Include Masked Data", value=False)
 
-                mask = (full_df['timestamp'].dt.date >= e_start) & (full_df['timestamp'].dt.date <= e_end)
-                if selected_locs:
-                    mask = mask & (full_df['Location'].isin(selected_locs))
-                
-                export_df = full_df.loc[mask].copy()
-                
-                if export_df.empty:
-                    st.warning("No data found for the selected criteria.")
-                else:
-                    export_df['Sensor'] = export_df['Location'] + " (" + export_df['NodeNum'].astype(str) + ")"
-                    
-                    wide_df = export_df.pivot_table(
-                        index='timestamp', columns='Sensor', values='temperature', aggfunc='first'
-                    ).reset_index()
+            # Clear old file buffer if user switches projects
+            if st.session_state.get('ready_excel_project') != selected_project:
+                st.session_state.pop('ready_excel_bytes', None)
+                st.session_state.pop('ready_excel_name', None)
 
-                    wide_df['timestamp'] = wide_df['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S')
-
-                    st.success(f"Report Ready: {len(wide_df.columns)-1} columns generated.")
-                    csv_data = wide_df.to_csv(index=False).encode('utf-8')
-                    
-                    st.download_button(
-                        label="💾 Download Custom CSV Export",
-                        data=csv_data,
-                        file_name=f"{selected_project}_Export_{datetime.now().strftime('%Y%m%d')}.csv",
-                        mime="text/csv",
-                        use_container_width=True
+            if st.button("📥 Export Full Project Data to Excel", type="primary", use_container_width=True):
+                with st.spinner(f"Pulling all-time data for {selected_project} and building Excel tabs..."):
+                    full_df = fetch_full_project_data(
+                        client=client,
+                        project_id=selected_project, 
+                        include_masked=include_masked
                     )
+
+                    if full_df.empty:
+                        st.warning("No telemetry records found for this project.")
+                    else:
+                        excel_bytes = build_project_closeout_excel(
+                            df=full_df,
+                            display_tz=display_tz,
+                            unit_mode=unit_mode,
+                            resample_hourly=resample_hourly
+                        )
+                        
+                        safe_proj_name = re.sub(r'[^A-Za-z0-9_-]+', '_', selected_project)
+                        st.session_state['ready_excel_bytes'] = excel_bytes
+                        st.session_state['ready_excel_name'] = f"{safe_proj_name}_Full_Data_{datetime.now().strftime('%Y%m%d')}.xlsx"
+                        st.session_state['ready_excel_project'] = selected_project
+                        
+                        valid_locs = full_df[~full_df['Location'].astype(str).str.upper().isin(['UNASSIGNED', 'NAN', 'NONE', ''])]['Location'].nunique()
+                        st.success(f"✅ Excel file ready! Generated {valid_locs} tabs from {len(full_df):,} records.")
+
+            if 'ready_excel_bytes' in st.session_state:
+                st.download_button(
+                    label=f"💾 Download {st.session_state['ready_excel_name']}",
+                    data=st.session_state['ready_excel_bytes'],
+                    file_name=st.session_state['ready_excel_name'],
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True
+                )
 
     # --- TAB 3: REFERENCE CURVE LIBRARY ---
     with tab_ref_library:
@@ -256,7 +435,6 @@ def render_data_processing_page(selected_project):
                     try:
                         curve_id = f.name.replace(".csv", "")
                         
-                        # Simplified encoding handling
                         f.seek(0)
                         try:
                             ref_df = pd.read_csv(f, skiprows=2, names=['Day', 'Temp'], encoding='utf-8')
@@ -264,7 +442,6 @@ def render_data_processing_page(selected_project):
                             f.seek(0)
                             ref_df = pd.read_csv(f, skiprows=2, names=['Day', 'Temp'], encoding='latin-1')
         
-                        # Data validation
                         ref_df['Day'] = pd.to_numeric(ref_df['Day'], errors='coerce')
                         ref_df['Temp'] = pd.to_numeric(ref_df['Temp'], errors='coerce')
                         ref_df = ref_df.dropna(subset=['Day', 'Temp'])
@@ -275,7 +452,6 @@ def render_data_processing_page(selected_project):
         
                         ref_df['CurveID'] = curve_id
         
-                        # Atomic Update: Delete old and Load new
                         client.query(f"DELETE FROM `{table_ref}` WHERE CurveID='{curve_id}'").result()
                         
                         job_config = bigquery.LoadJobConfig(
