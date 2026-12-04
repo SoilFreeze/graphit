@@ -20,8 +20,7 @@ from app.utils.config import PROJECT_ID, DATASET_ID, MASTER_VIEW
 
 def natural_sort_key(text):
     """Sorts strings containing numbers logically (e.g., T1, T2, T10)."""
-    return [int(c) if c.isdigit() else str(c).lower() for c in re.split(r'(\d+)', str(text))]
-
+    return tuple((0, int(c)) if c.isdigit() else (1, str(c).lower()) for c in re.split(r'(\d+)', str(text)))
 
 def sanitize_sheet_name(name, existing_names):
     """Enforces Excel's 31-character tab limit and strips forbidden characters."""
@@ -144,11 +143,13 @@ def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", r
             if tab_df.empty:
                 continue
 
-            # Order columns by Depth first (Temp Pipes), then naturally (Banks)
-            col_order_meta = tab_df[['Col_Label', 'Depth_Num']].drop_duplicates(subset=['Col_Label']).copy()
-            col_order_meta['depth_sort'] = col_order_meta['Depth_Num'].fillna(999999)
-            col_order_meta['nat_sort'] = col_order_meta['Col_Label'].apply(natural_sort_key)
-            ordered_cols = col_order_meta.sort_values(by=['depth_sort', 'nat_sort'])['Col_Label'].tolist()
+           col_order_meta = tab_df[['Col_Label', 'Depth_Num']].drop_duplicates(subset=['Col_Label'])
+            ordered_cols = [
+                label for label, _ in sorted(
+                    zip(col_order_meta['Col_Label'], col_order_meta['Depth_Num'].fillna(999999)),
+                    key=lambda x: (x[1], natural_sort_key(x[0]))
+                )
+            ]
 
             if resample_hourly:
                 tab_df['timestamp'] = tab_df['timestamp'].dt.floor('1h')
