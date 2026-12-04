@@ -22,6 +22,7 @@ def natural_sort_key(text):
     """Sorts strings containing numbers logically (e.g., T1, T2, T10)."""
     return tuple((0, int(c)) if c.isdigit() else (1, str(c).lower()) for c in re.split(r'(\d+)', str(text)))
 
+
 def sanitize_sheet_name(name, existing_names):
     """Enforces Excel's 31-character tab limit and strips forbidden characters."""
     clean = re.sub(r'[:\\/?*\[\]]', '_', str(name)).strip() or "Sheet"
@@ -143,7 +144,8 @@ def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", r
             if tab_df.empty:
                 continue
 
-           col_order_meta = tab_df[['Col_Label', 'Depth_Num']].drop_duplicates(subset=['Col_Label'])
+            # Order columns by Depth first (Temp Pipes), then naturally (Banks)
+            col_order_meta = tab_df[['Col_Label', 'Depth_Num']].drop_duplicates(subset=['Col_Label'])
             ordered_cols = [
                 label for label, _ in sorted(
                     zip(col_order_meta['Col_Label'], col_order_meta['Depth_Num'].fillna(999999)),
@@ -198,34 +200,34 @@ def render_data_processing_page(selected_project):
     and Theoretical Reference Curve Library.
     """
     st.header("⚙️ Data Processing & Reference Engine")
-    
+
     client = get_bq_client()
     if client is None:
         st.error("Database connection unavailable.")
         return
-        
+
     tab_upload, tab_export, tab_ref_library = st.tabs([
-        "📄 Upload Telemetry", 
+        "📄 Upload Telemetry",
         "📥 Export Report",
         "📈 Ref Curve Library"
     ])
-    
+
     # --- TAB 1: UPLOAD LOGIC ---
     with tab_upload:
         st.subheader("📄 Manual File Ingestion")
         st.info("Supports: Lord SensorConnect (Wide), Lord SensorCloud (Long), and Native SensorPush formats.")
-        
+
         u_files = st.file_uploader(
-            "Select CSV or Excel files", 
-            type=['csv', 'xlsx', 'zip'], 
-            key="manual_upload_main", 
+            "Select CSV or Excel files",
+            type=['csv', 'xlsx', 'zip'],
+            key="manual_upload_main",
             accept_multiple_files=True
-        ) 
-    
+        )
+
         if u_files:
             all_processed_dfs = []
             target_table = None
-    
+
             for f in u_files:
                 try:
                     df_raw = None
@@ -256,7 +258,7 @@ def render_data_processing_page(selected_project):
                         df_processed = pd.DataFrame()
                         actual_headers = list(df_raw.columns)
                         clean_headers = [str(h).strip().lower() for h in actual_headers]
-                        
+
                         if is_sensorconnect:
                             time_col = [h for h in actual_headers if 'time' in h.lower()][0]
                             value_vars = [h for h in actual_headers if h != time_col]
@@ -265,7 +267,7 @@ def render_data_processing_page(selected_project):
                             df_processed['NodeNum'] = df_melted['NodeNum'].str.strip().str.replace(':', '-')
                             df_processed['temperature'] = pd.to_numeric(df_melted['temperature'], errors='coerce')
                             target_table = "raw_lord"
-                        
+
                         elif any(k in clean_headers for k in ['channel', 'node']) and any('time' in h for h in clean_headers):
                             time_h = actual_headers[next(i for i, h in enumerate(clean_headers) if 'time' in h)]
                             node_h = actual_headers[next(i for i, h in enumerate(clean_headers) if 'channel' in h or 'node' in h)]
@@ -274,30 +276,30 @@ def render_data_processing_page(selected_project):
                             df_processed['NodeNum'] = df_raw[node_h].str.strip().str.replace(':', '-')
                             df_processed['temperature'] = pd.to_numeric(df_raw[temp_h], errors='coerce')
                             target_table = "raw_lord"
-                            
+
                         else:  # Generic SensorPush or similar CSV
                             t_match = next((h for h in actual_headers if 'timestamp' in h.lower() or 'time' in h.lower()), None)
                             v_match = next((h for h in actual_headers if 'temp' in h.lower() or 'probe' in h.lower()), None)
                             if t_match and v_match:
                                 df_processed['timestamp'] = pd.to_datetime(df_raw[t_match], errors='coerce', utc=True)
                                 df_processed['temperature'] = pd.to_numeric(df_raw[v_match], errors='coerce')
-                                
+
                                 raw_filename = f_identifier.split('/')[-1].replace('.csv', '').strip()
                                 if '-starts-' in raw_filename:
                                     clean_node_num = raw_filename.split('-starts-')[0].strip()
                                 else:
                                     clean_node_num = raw_filename
-                                    
+
                                 df_processed['NodeNum'] = clean_node_num
                                 target_table = "raw_sensorpush"
-                        
+
                         if not df_processed.empty:
                             df_processed = df_processed.dropna(subset=['timestamp', 'temperature'])
                             all_processed_dfs.append(df_processed)
-                            
+
                             display_name = df_processed['NodeNum'].iloc[0] if 'NodeNum' in df_processed.columns else f_identifier
                             st.write(f"✅ {display_name}: {len(df_processed)} records.")
-                
+
                 except Exception as e:
                     st.error(f"❌ Error processing {f.name}: {e}")
 
@@ -305,7 +307,7 @@ def render_data_processing_page(selected_project):
             if all_processed_dfs and target_table:
                 combined_df = pd.concat(all_processed_dfs, ignore_index=True)
                 combined_df['temperature'] = combined_df['temperature'].round(1)
-                
+
                 if st.button(f"🚀 Commit {len(combined_df)} records to {target_table}"):
                     with st.spinner("Writing to BigQuery..."):
                         table_id = f"{PROJECT_ID}.{DATASET_ID}.{target_table}"
@@ -313,7 +315,7 @@ def render_data_processing_page(selected_project):
                             schema=[
                                 bigquery.SchemaField("timestamp", "TIMESTAMP"),
                                 bigquery.SchemaField("NodeNum", "STRING"),
-                                bigquery.SchemaField("temperature", "FLOAT"), 
+                                bigquery.SchemaField("temperature", "FLOAT"),
                             ],
                             write_disposition="WRITE_APPEND"
                         )
@@ -332,8 +334,8 @@ def render_data_processing_page(selected_project):
 
             c1, c2 = st.columns(2)
             resample_hourly = c1.checkbox(
-                "Resample to Hourly Averages", 
-                value=True, 
+                "Resample to Hourly Averages",
+                value=True,
                 help="Recommended for completed multi-month projects to keep file sizes fast and clean."
             )
             include_masked = c2.checkbox("Include Masked Data", value=False)
@@ -347,7 +349,7 @@ def render_data_processing_page(selected_project):
                 with st.spinner(f"Pulling all-time data for {selected_project} and building Excel tabs..."):
                     full_df = fetch_full_project_data(
                         client=client,
-                        project_id=selected_project, 
+                        project_id=selected_project,
                         include_masked=include_masked
                     )
 
@@ -360,12 +362,12 @@ def render_data_processing_page(selected_project):
                             unit_mode=unit_mode,
                             resample_hourly=resample_hourly
                         )
-                        
+
                         safe_proj_name = re.sub(r'[^A-Za-z0-9_-]+', '_', selected_project)
                         st.session_state['ready_excel_bytes'] = excel_bytes
                         st.session_state['ready_excel_name'] = f"{safe_proj_name}_Full_Data_{datetime.now().strftime('%Y%m%d')}.xlsx"
                         st.session_state['ready_excel_project'] = selected_project
-                        
+
                         valid_locs = full_df[~full_df['Location'].astype(str).str.upper().isin(['UNASSIGNED', 'NAN', 'NONE', ''])]['Location'].nunique()
                         st.success(f"✅ Excel file ready! Generated {valid_locs} tabs from {len(full_df):,} records.")
 
@@ -382,10 +384,10 @@ def render_data_processing_page(selected_project):
     with tab_ref_library:
         st.subheader("📚 Theoretical Curve Library")
         st.write("Manage the target temperature curves used for visual goal-tracking on graphs.")
-        
+
         with st.expander("🗑️ Library Management (Delete/Purge)", expanded=False):
             st.warning("Action is permanent. Purging will remove curves from all graphs.")
-            
+
             try:
                 lib_df = client.query(f"SELECT DISTINCT CurveID FROM `{PROJECT_ID}.{DATASET_ID}.reference_curves`").to_dataframe()
                 if not lib_df.empty:
@@ -419,42 +421,42 @@ def render_data_processing_page(selected_project):
 
         st.write("### 📤 Upload New Curves")
         st.caption("Expected Format: CSV files (e.g., `2527-TP1.csv`). Data should start on Row 3. Col 1: Day, Col 2: Temp.")
-        
+
         u_files = st.file_uploader(
-            "Select CSV Files", 
-            type="csv", 
-            accept_multiple_files=True, 
-            key="ref_uploader_v6" 
+            "Select CSV Files",
+            type="csv",
+            accept_multiple_files=True,
+            key="ref_uploader_v6"
         )
-        
+
         if u_files:
             if st.button("💾 Commit Files to BigQuery", key="commit_ref_btn_final", use_container_width=True):
                 progress_bar = st.progress(0)
                 table_ref = f"{PROJECT_ID}.{DATASET_ID}.reference_curves"
-        
+
                 for idx, f in enumerate(u_files):
                     try:
                         curve_id = f.name.replace(".csv", "")
-                        
+
                         f.seek(0)
                         try:
                             ref_df = pd.read_csv(f, skiprows=2, names=['Day', 'Temp'], encoding='utf-8')
                         except UnicodeDecodeError:
                             f.seek(0)
                             ref_df = pd.read_csv(f, skiprows=2, names=['Day', 'Temp'], encoding='latin-1')
-        
+
                         ref_df['Day'] = pd.to_numeric(ref_df['Day'], errors='coerce')
                         ref_df['Temp'] = pd.to_numeric(ref_df['Temp'], errors='coerce')
                         ref_df = ref_df.dropna(subset=['Day', 'Temp'])
-                        
+
                         if ref_df.empty:
                             st.error(f"❌ {f.name} contained no valid numeric data.")
                             continue
-        
+
                         ref_df['CurveID'] = curve_id
-        
+
                         client.query(f"DELETE FROM `{table_ref}` WHERE CurveID='{curve_id}'").result()
-                        
+
                         job_config = bigquery.LoadJobConfig(
                             schema=[
                                 bigquery.SchemaField("Day", "INTEGER"),
@@ -463,15 +465,15 @@ def render_data_processing_page(selected_project):
                             ],
                             write_disposition="WRITE_APPEND"
                         )
-                        
+
                         client.load_table_from_dataframe(ref_df, table_ref, job_config=job_config).result()
                         st.toast(f"Success: {curve_id}", icon="✅")
-                                    
+
                     except Exception as e:
                         st.error(f"❌ Error processing {f.name}: {e}")
-                    
+
                     progress_bar.progress((idx + 1) / len(u_files))
-                
+
                 st.success("Library Processing Complete.")
                 st.cache_data.clear()
                 time.sleep(1)
@@ -485,7 +487,7 @@ def render_data_processing_page(selected_project):
                 f"FROM `{PROJECT_ID}.{DATASET_ID}.reference_curves` "
                 f"GROUP BY CurveID ORDER BY CurveID"
             ).to_dataframe()
-            
+
             if not inventory_df.empty:
                 st.dataframe(inventory_df, use_container_width=True, hide_index=True)
             else:
