@@ -176,8 +176,8 @@ def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", r
             ]
 
             if resample_hourly:
-                tab_df['timestamp'] = tab_df['timestamp'].dt.floor('1h')
-
+                tab_df['timestamp'] = tab_df['timestamp'].dt.tz_convert('UTC').dt.floor('1h').dt.tz_convert(display_tz)
+                
             wide_df = tab_df.pivot_table(
                 index='timestamp',
                 columns='Col_Label',
